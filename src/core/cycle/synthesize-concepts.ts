@@ -25,7 +25,7 @@ import { writeReceipt } from '../extract/receipt-writer.ts';
 import { upsertExtractRollup } from '../extract/rollup-writer.ts';
 import { chat as gatewayChat } from '../ai/gateway.ts';
 
-const DEFAULT_BUDGET_USD = 1.5;
+const DEFAULT_BUDGET_USD = Number(process.env.GBRAIN_SYNTH_BUDGET_USD ?? '1.5');
 const TIER_T1_MIN = 10;
 const TIER_T2_MIN = 5;
 const TIER_T3_MIN = 2;
@@ -60,6 +60,21 @@ based on multiple atom-shaped insights that reference it.
 Output ONLY the summary paragraph (3-5 sentences). No headers, no JSON,
 no preamble. Write in plain English, present-tense voice. Synthesize what
 the atoms collectively SAY about the concept; don't enumerate the atoms.`;
+
+// Reasoning-model guard: some Anthropic-compatible providers (e.g. MiniMax) emit
+// chain-of-thought as plain text in the response; AI SDK surfaces it in .text. Strip
+// leading reasoning so the concept body is the final synthesis only. No-op when clean.
+function stripReasoning(raw: string): string {
+  let t = (raw || '').trim();
+  if (!t) return '';
+  const handoff = /(?:here(?:'s| is)|final|the)\s+(?:the\s+)?(?:synthesis|summary)(?:\s+paragraph)?\s*[:\-]\s*/gi;
+  const ms = [...t.matchAll(handoff)];
+  if (ms.length) t = t.slice(ms[ms.length - 1].index! + ms[ms.length - 1][0].length).trim();
+  const reasoningStart = /^(let me\b|let's\b|the atoms?\b|key themes?\b|i need\b|i'll\b|looking at\b|okay,?\b|\d+[.)]\s)/i;
+  const paras = t.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
+  const kept = paras.filter((p) => !reasoningStart.test(p));
+  return (kept.length ? kept : paras).join('\n\n').trim();
+}
 
 export async function runPhaseSynthesizeConcepts(
   engine: BrainEngine,
@@ -172,7 +187,8 @@ export async function runPhaseSynthesizeConcepts(
   for (const group of atomGroups) {
     tierCounts[group.tier]++;
     let narrative: string;
-    if (group.tier === 'T1' || group.tier === 'T2') {
+    const llmAllTiers = process.env.GBRAIN_SYNTH_ALL_TIERS === '1';
+    if (group.tier === 'T1' || group.tier === 'T2' || llmAllTiers) {
       if (estimatedSpendUsd >= budgetCap) {
         narrative = deterministicNarrative(group);
       } else {
@@ -192,7 +208,7 @@ export async function runPhaseSynthesizeConcepts(
                     .join('\n\n')}`,
               },
             ],
-            maxTokens: 500,
+            maxTokens: Number(process.env.GBRAIN_SYNTH_MAXTOK ?? '500'),
           });
           // Post-await yield (T3): the LLM call is the main TTL hazard
           // codex flagged. Throttle inside maybeYield bounds the actual
@@ -201,7 +217,7 @@ export async function runPhaseSynthesizeConcepts(
           // Sonnet at ~$3/M input + $15/M output
           estimatedSpendUsd +=
             (result.usage.input_tokens * 3.0 + result.usage.output_tokens * 15.0) / 1_000_000;
-          narrative = result.text.trim() || deterministicNarrative(group);
+          narrative = stripReasoning(result.text) || deterministicNarrative(group);
         } catch (err) {
           failures.push({
             concept: group.conceptSlug,
